@@ -1,0 +1,114 @@
+name: Build ProtobufGuard v7b
+on:
+  workflow_dispatch:
+jobs:
+  b:
+    runs-on: macos-latest
+    steps:
+      - name: Source
+        run: |
+          mkdir -p src && cat > src/Tweak.m << 'OBJC'
+          #import <Foundation/Foundation.h>
+          #import <objc/runtime.h>
+          #import <mach/mach.h>
+          #import <string.h>
+          #import <stdlib.h>
+          #import <stdint.h>
+
+          // v7b: hook -[MMContext marsLongLinkName]
+          //  - 全程 void* + vm_read 读 m_marsLongLink，绝不把可能是垃圾的值交给 ARC/objc runtime
+          //  - 成员无效(nil/垃圾/悬垂) -> 返回 @""，从源头断掉 std::string operator= 崩溃
+          //  - 不再 hook TryStart：所有 CGI 放行（解决 v6 的"连接中"死锁）
+          //  - 兜底：getter hook 装不上时，退化为拦截 TryStart（不崩，但网络会连接中）
+
+          static IMP  gMllnOrig = NULL;
+          static Ivar gLinkIvar = NULL;
+
+          static BOOL probeRead(vm_address_t addr, vm_size_t len) {
+              vm_size_t out = 0;
+              unsigned char buf[64];
+              return vm_read_overwrite(mach_task_self(), addr, len,
+                                       (vm_address_t)buf, &out) == KERN_SUCCESS && out == len;
+          }
+
+          static BOOL linkPtrValid(void* p) {
+              uintptr_t v = (uintptr_t)p;
+              if (v == 0) return NO;                    // nil
+              if (v < 0x100000000ULL) return NO;        // 小整数/垃圾
+              if (v > 0x7FFFF0000000ULL) return NO;     // 内核/异常高位
+              if (v & 0x7) return NO;                   // 未对齐
+              if (!probeRead((vm_address_t)v, 32)) return NO;      // 对象本体可读
+              void* isa = *(void**)p;                   // 原始读 isa，不经 object_getClass
+              uintptr_t iv = (uintptr_t)isa;
+              if (iv == 0 || iv < 0x100000000ULL || (iv & 0x7)) return NO;
+              if (!probeRead((vm_address_t)iv, 32)) return NO;     // isa 可读
+              return YES;
+          }
+
+          static void* rawLinkPtr(id self) {
+              if (!gLinkIvar) return NULL;
+              char* base = (char*)self;
+              ptrdiff_t off = ivar_getOffset(gLinkIvar);
+              return *(void**)(base + off);            // 纯指针读取，不 retain
+          }
+
+          static id hMlln(id self, SEL _cmd) {
+              void* p = rawLinkPtr(self);
+              if (!linkPtrValid(p)) return @"";        // 坏成员 -> 合法空串
+              if (gMllnOrig) return ((id(*)(id, SEL))gMllnOrig)(self, _cmd);
+              return @"";
+          }
+
+          static BOOL hTryFallback(id self, SEL _cmd) { return NO; }
+
+          __attribute__((constructor))
+          static void entry(void) {
+              @autoreleasepool {
+                  Class mmc = NSClassFromString(@"MMContext");
+                  Method m = mmc ? class_getInstanceMethod(mmc, sel_registerName("marsLongLinkName")) : NULL;
+                  const char* te = m ? method_getTypeEncoding(m) : NULL;
+                  if (mmc && m && te && te[0] == '@') {
+                      unsigned n = 0;
+                      Ivar* ivs = class_copyIvarList(mmc, &n);
+                      for (unsigned i = 0; i < n; i++) {
+                          const char* nm = ivar_getName(ivs[i]);
+                          if (nm && strcmp(nm, "m_marsLongLink") == 0) {
+                              gLinkIvar = ivs[i];
+                              break;
+                          }
+                      }
+                      free(ivs);
+                      gMllnOrig = method_setImplementation(m, (IMP)hMlln);
+                      NSLog(@"[ProtobufGuard v7b] hooked (ivar %s)",
+                            gLinkIvar ? "found" : "NOT found");
+                  } else {
+                      NSLog(@"[ProtobufGuard v7b] getter unavailable (cls=%d m=%d ret=%s) FALLBACK",
+                            mmc != nil, m != NULL, te ? te : "?");
+                      Class pe = NSClassFromString(@"ProtobufEvent");
+                      Method ts = pe ? class_getInstanceMethod(pe, sel_registerName("TryStart")) : NULL;
+                      if (ts) method_setImplementation(ts, (IMP)hTryFallback);
+                  }
+              }
+          }
+          OBJC
+      - name: Build (arm64 + arm64e)
+        run: |
+          SDK=$(xcrun --sdk iphoneos --show-sdk-path)
+          for arch in arm64 arm64e; do
+            xcrun -sdk $SDK clang -arch $arch -dynamiclib \
+              -framework Foundation \
+              -install_name @rpath/ProtobufGuard.dylib \
+              -o src/ProtobufGuard_$arch.dylib src/Tweak.m || exit 1
+          done
+          lipo -create src/ProtobufGuard_arm64.dylib src/ProtobufGuard_arm64e.dylib \
+            -output ProtobufGuard.dylib
+      - name: Sign (ad-hoc, required by LiveContainer)
+        run: |
+          brew install ldid || true
+          ldid -S ProtobufGuard.dylib
+          otool -l ProtobufGuard.dylib | grep -A3 CODE_SIGNATURE || true
+      - name: Upload
+        uses: actions/upload-artifact@v4
+        with:
+          name: ProtobufGuard
+          path: ProtobufGuard.dylib
