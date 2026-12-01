@@ -1,0 +1,79 @@
+name: Build ProtobufGuard v8
+on:
+  workflow_dispatch:
+jobs:
+  b:
+    runs-on: macos-latest
+    steps:
+      - name: Source
+        run: |
+          mkdir -p src && cat > src/Tweak.m << 'OBJC'
+          #import <Foundation/Foundation.h>
+          #import <objc/runtime.h>
+
+          // v8: -[MMContext marsLongLinkName] 返回 ^v (const char* C 字符串)
+          // realStart 把它的返回值直接交给 std::string::operator=，
+          // 成员 m_marsLongLink 为 nil/垃圾时即 operator=(nil) -> 读 0x17 崩溃。
+          // 本版把该 getter 永久钉死为合法空 C 串 ""，断掉崩溃链；
+          // 不 hook TryStart、不拦任何 CGI（v6/v7b "连接中" 的根因）。
+
+          static IMP gOrig = NULL;
+          static const char kEmpty[] = "";
+
+          static void* hMlln(id self, SEL _cmd) {
+              // 不触碰 self 任何成员、不调原实现：
+              // 成员检查本身也会踩垃圾指针（v5 就崩在检查里），钉死最安全。
+              return (void*)kEmpty;
+          }
+
+          __attribute__((constructor))
+          static void entry(void) {
+              @autoreleasepool {
+                  NSMutableString *diag = [NSMutableString string];
+                  Class mmc = NSClassFromString(@"MMContext");
+                  [diag appendFormat:@"[v8] cls=%@\n", mmc];
+                  Method m = mmc ? class_getInstanceMethod(mmc, sel_registerName("marsLongLinkName")) : NULL;
+                  const char *te = m ? method_getTypeEncoding(m) : NULL;
+                  [diag appendFormat:@"[v8] method=%p types=%s\n", m, te ? te : "(null)"];
+                  if (m) {
+                      gOrig = method_setImplementation(m, (IMP)hMlln);
+                      IMP now = method_getImplementation(m);
+                      [diag appendFormat:@"[v8] HOOKED orig=%p now=%p expect=%p ok=%d\n",
+                            gOrig, now, (IMP)hMlln, now == (IMP)hMlln];
+                  } else {
+                      [diag appendString:@"[v8] NOT HOOKED\n"];
+                  }
+                  // 写诊断文件（AFC 可读），一次确认 hook 是否真的装上
+                  NSArray *dirs = NSSearchPathForDirectoriesInDomains(NSDocumentDirectory, NSUserDomainMask, YES);
+                  for (NSString *d in dirs) {
+                      [diag writeToFile:[d stringByAppendingPathComponent:@".pg_v8_diag.txt"]
+                             atomically:YES encoding:NSUTF8StringEncoding error:nil];
+                  }
+                  NSString *p2 = [[NSHomeDirectory() stringByAppendingPathComponent:@"Documents"]
+                                  stringByAppendingPathComponent:@".pg_v8_diag.txt"];
+                  [diag writeToFile:p2 atomically:YES encoding:NSUTF8StringEncoding error:nil];
+                  NSLog(@"[ProtobufGuard v8] %@", diag);
+              }
+          }
+          OBJC
+      - name: Build (arm64 + arm64e)
+        run: |
+          SDK=$(xcrun --sdk iphoneos --show-sdk-path)
+          for arch in arm64 arm64e; do
+            xcrun -sdk $SDK clang -arch $arch -dynamiclib \
+              -framework Foundation \
+              -install_name @rpath/ProtobufGuard.dylib \
+              -o src/ProtobufGuard_$arch.dylib src/Tweak.m || exit 1
+          done
+          lipo -create src/ProtobufGuard_arm64.dylib src/ProtobufGuard_arm64e.dylib \
+            -output ProtobufGuard.dylib
+      - name: Sign (ad-hoc, required by LiveContainer)
+        run: |
+          brew install ldid || true
+          ldid -S ProtobufGuard.dylib
+          otool -l ProtobufGuard.dylib | grep -A3 CODE_SIGNATURE || true
+      - name: Upload
+        uses: actions/upload-artifact@v4
+        with:
+          name: ProtobufGuard
+          path: ProtobufGuard.dylib
