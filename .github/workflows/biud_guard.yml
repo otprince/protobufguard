@@ -1,0 +1,33 @@
+name: protobuf-guard-signed
+on: [push, workflow_dispatch]
+jobs:
+  b:
+    runs-on: macos-latest
+    steps:
+      - run: |
+          cat > a.m <<'E'
+          #import <Foundation/Foundation.h>
+          #import <objc/runtime.h>
+          static BOOL (*gMon)(id,SEL); static IMP gTry;
+          static BOOL hMon(id s, SEL c){ return NO; }
+          static BOOL hTry(id s, SEL c){
+            if (gMon && gMon(s, sel_registerName("isDataReportMonitor"))) return NO;
+            return gTry ? ((BOOL(*)(id,SEL))gTry)(s, c) : NO;
+          }
+          __attribute__((constructor)) static void initPG(void){
+            Class k = objc_getClass("ProtobufEvent"); if (!k) return;
+            Method m = class_getInstanceMethod(k, sel_registerName("isDataReportMonitor"));
+            if (m) gMon = (BOOL(*)(id,SEL))method_setImplementation(m, (IMP)hMon);
+            m = class_getInstanceMethod(k, sel_registerName("TryStart"));
+            if (m) gTry = method_setImplementation(m, (IMP)hTry);
+            NSLog(@"[ProtobufGuard] ready");
+          }
+          E
+          S=$(xcrun --sdk iphoneos --show-sdk-path)
+          clang -arch arm64 -arch arm64e -miphoneos-version-min=15.0 -isysroot "$S" -dynamiclib -fobjc-arc -framework Foundation -o ProtobufGuard.dylib a.m || clang -arch arm64 -miphoneos-version-min=15.0 -isysroot "$S" -dynamiclib -fobjc-arc -framework Foundation -o ProtobufGuard.dylib a.m
+          echo "--- ad-hoc 签名 ---"
+          brew install ldid || true
+          ldid -S ProtobufGuard.dylib || echo "ldid 缺失，产物未签名"
+          ls -l ProtobufGuard.dylib
+      - uses: actions/upload-artifact@v4
+        with: {name: ProtobufGuard, path: ProtobufGuard.dylib}
