@@ -1,0 +1,104 @@
+name: Build ProtobufGuard v7
+on:
+  workflow_dispatch:
+jobs:
+  b:
+    runs-on: macos-latest
+    steps:
+      - name: Source
+        run: |
+          mkdir -p src && cat > src/Tweak.m << 'OBJC'
+          #import <Foundation/Foundation.h>
+          #import <objc/runtime.h>
+          #import <mach/mach.h>
+          #import <string.h>
+          #import <stdlib.h>
+
+          // v7: hook -[MMContext marsLongLinkName] —— m_marsLongLink 无效时返回 @"",
+          // 断掉 realStart 里 std::string operator=(nil/垃圾) 的崩溃链；
+          // TryStart 不再 hook，全部 CGI 放行（解决 v6 的"连接中"死锁）。
+
+          static IMP  gMllnOrig = NULL;
+          static Ivar gLinkIvar = NULL;
+
+          static BOOL probeRead(const void* addr, size_t len) {
+              vm_size_t out = 0;
+              char buf[64];
+              return vm_read_overwrite(mach_task_self(),
+                                       (vm_address_t)(uintptr_t)addr, len,
+                                       (vm_address_t)buf, &out) == KERN_SUCCESS;
+          }
+
+          static BOOL linkPtrValid(id obj) {
+              if (!obj) return NO;
+              uintptr_t p = (uintptr_t)obj;
+              if (p < 0x1000000) return NO;   // 过小 = 垃圾
+              if (p & 0x7)       return NO;   // 未对齐
+              if (!probeRead((const void*)p, 32)) return NO;      // 对象本体可读
+              Class isa = object_getClass(obj);
+              if (!isa || !probeRead((const void*)isa, 32)) return NO; // isa 可读
+              return class_getName(isa) != NULL;
+          }
+
+          static id hMlln(id self, SEL _cmd) {
+              if (gLinkIvar) {
+                  id obj = object_getIvar(self, gLinkIvar);
+                  if (!linkPtrValid(obj)) {
+                      return @"";   // nil / 垃圾 / 悬垂 → 给一个合法空串
+                  }
+              }
+              if (gMllnOrig) return ((id(*)(id, SEL))gMllnOrig)(self, _cmd);
+              return @"";
+          }
+
+          __attribute__((constructor))
+          static void entry(void) {
+              @autoreleasepool {
+                  Class c = NSClassFromString(@"MMContext");
+                  if (!c) { NSLog(@"[ProtobufGuard v7] class missing"); return; }
+
+                  unsigned n = 0;
+                  Ivar* ivs = class_copyIvarList(c, &n);
+                  for (unsigned i = 0; i < n; i++) {
+                      const char* nm = ivar_getName(ivs[i]);
+                      if (nm && strcmp(nm, "m_marsLongLink") == 0) {
+                          gLinkIvar = ivs[i];
+                          break;
+                      }
+                  }
+                  free(ivs);
+
+                  Method m = class_getInstanceMethod(c, sel_registerName("marsLongLinkName"));
+                  if (!m) { NSLog(@"[ProtobufGuard v7] getter missing"); return; }
+                  const char* te = method_getTypeEncoding(m);
+                  if (!te || te[0] != '@') {
+                      NSLog(@"[ProtobufGuard v7] unexpected ret type: %s", te ? te : "?");
+                      return;
+                  }
+                  gMllnOrig = method_setImplementation(m, (IMP)hMlln);
+                  NSLog(@"[ProtobufGuard v7] hooked (ivar %s)",
+                        gLinkIvar ? "found" : "NOT found");
+              }
+          }
+          OBJC
+      - name: Build (arm64 + arm64e, both SDKs)
+        run: |
+          SDK=$(xcrun --sdk iphoneos --show-sdk-path)
+          for dest in arm64 arm64e; do
+            xcrun -sdk $SDK clang -arch $dest -dynamiclib \
+              -framework Foundation \
+              -install_name @rpath/ProtobufGuard.dylib \
+              -o src/ProtobufGuard_$dest.dylib src/Tweak.m || exit 1
+          done
+          lipo -create src/ProtobufGuard_arm64.dylib src/ProtobufGuard_arm64e.dylib \
+            -output ProtobufGuard.dylib
+      - name: Sign (ad-hoc, required by LiveContainer)
+        run: |
+          brew install ldid || true
+          ldid -S ProtobufGuard.dylib
+          otool -l ProtobufGuard.dylib | grep -A3 CODE_SIGNATURE || true
+      - name: Upload
+        uses: actions/upload-artifact@v4
+        with:
+          name: ProtobufGuard
+          path: ProtobufGuard.dylib
