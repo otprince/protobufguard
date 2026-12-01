@@ -1,4 +1,4 @@
-name: protobuf-guard-v3
+name: protobuf-guard-v5
 on: [push, workflow_dispatch]
 jobs:
   b:
@@ -8,17 +8,35 @@ jobs:
           cat > a.m <<'E'
           #import <Foundation/Foundation.h>
           #import <objc/runtime.h>
+          #import <objc/message.h>
           static IMP gTry;
-          // v3: 无条件拦截 TryStart（坏对象无法区分，全部放行改为全部拦截）
+          static Class gCtx;
+          static SEL gLL;
+          // v5: 双层就绪守卫。崩溃链（逆向确认）：
+          //   realStart -> [[MMContext currentContext] marsLongLinkName] 返回 nil
+          //   -> std::string operator=(nil) 读 0x17。
+          // marsLongLinkName = 加载 self+160 的成员对象指针再 msgSend，成员未初始化时
+          // 返回 nil（Mars 长连接未就绪）。守卫用同一方法同一返回值做判断：
+          // 任一层未就绪 -> 拦截 TryStart；就绪 -> 放行，网络正常。
           static BOOL hTry(id s, SEL c){
-            (void)s; (void)c;
-            return NO;
+            if (gCtx && gLL) {
+              id ctx = ((id(*)(Class, SEL))objc_msgSend)(gCtx, sel_registerName("currentContext"));
+              if (!ctx) return NO;
+              if (!((id(*)(id, SEL))objc_msgSend)(ctx, gLL)) return NO;
+            }
+            return gTry ? ((BOOL(*)(id, SEL))gTry)(s, c) : NO;
           }
           __attribute__((constructor)) static void initPG(void){
+            gCtx = objc_getClass("MMContext");
             Class k = objc_getClass("ProtobufEvent"); if (!k) return;
+            if (gCtx && class_getInstanceMethod(gCtx, sel_registerName("marsLongLinkName")))
+              gLL = sel_registerName("marsLongLinkName");
             Method m = class_getInstanceMethod(k, sel_registerName("TryStart"));
             if (m) gTry = method_setImplementation(m, (IMP)hTry);
-            NSLog(@"[ProtobufGuard v3] TryStart fully blocked");
+            NSLog(@"[ProtobufGuard v5] guard=%@ ctx=%@ ll=%@",
+                  m ? @"on" : @"no TryStart",
+                  gCtx ? @"ok" : @"missing",
+                  gLL ? @"ok" : @"missing");
           }
           E
           S=$(xcrun --sdk iphoneos --show-sdk-path)
