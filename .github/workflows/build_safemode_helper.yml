@@ -79,12 +79,11 @@ jobs:
                           }
                           .font(.caption)
                       }
-                      Button(action: applyAndLaunch) {
-                          Text("写入并启动微信").bold()
+                      Button(action: writeAndExit) {
+                          Text("写入并退出").bold()
                       }
                       .buttonStyle(.borderedProminent)
                       .disabled(found.isEmpty)
-                      Button("仅写入，不启动") { _ = apply() }.font(.footnote)
                       Button("重新扫描") { scan() }.font(.footnote)
                       Button("枚举 keychain（只读，不删除）") { dumpKeychain() }.font(.footnote)
                       Button("强制登出（备份后清除登录态并启动微信）", role: .destructive) { forceLogout() }.font(.footnote)
@@ -133,6 +132,9 @@ jobs:
                   var ok = false
                   for uuid in found {
                       let p = root + "/" + uuid + "/Documents/SafeMode.dat"
+                      // 删除 dylib 的循环标记, 确保下次启动必定进自诊断
+                      let mk = root + "/" + uuid + "/Documents/.smf_done"
+                      if fm.fileExists(atPath: mk) { try? fm.removeItem(atPath: mk) }
                       let data: Data
                       if let old = fm.contents(atPath: p), let fixed = patch(old) {
                           data = fixed
@@ -151,46 +153,10 @@ jobs:
                   return ok
               }
 
-              func applyAndLaunch() {
-                  let success = apply()
-                  guard success else { return }
-                  status += "\n正在启动容器内微信..."
-                  launchWeChat()
-              }
-
-              func launchWeChat() {
-                  // bundle-name 必须是 .app 文件夹名（LC 源码: 与 bundlePath.lastPathComponent 比较）
-                  let urlStr = "livecontainer://livecontainer-launch?bundle-name=com.tencent.xin.app"
-                  var diag: [String] = []
-                  diag.append("t=\(String(Int(Date().timeIntervalSince1970)))")
-                  diag.append("url=\(urlStr)")
-                  diag.append("guestHome=\(NSHomeDirectory())")
-                  if let u = URL(string: "livecontainer://") {
-                      diag.append("canOpen=\(UIApplication.shared.canOpenURL(u))")
-                  }
-                  guard let url = URL(string: urlStr) else {
-                      diag.append("URL构造失败"); writeDiag(diag)
-                      status += "\n❌ URL 构造失败，请手动打开微信"; return
-                  }
-                  UIApplication.shared.open(url, options: [:]) { opened in
-                      DispatchQueue.main.async {
-                          diag.append("opened=\(opened)")
-                          self.writeDiag(diag)
-                          self.status += opened ? "\n✅ 已发出启动请求（如弹出确认框请点确认）" : "\n❌ 系统拒绝启动，请手动打开微信"
-                      }
-                  }
-              }
-
-              func writeDiag(_ lines: [String]) {
-                  let p = NSHomeDirectory() + "/Documents/launch_diag.txt"
-                  let text = lines.joined(separator: " | ") + "\n"
-                  if let fh = FileHandle(forWritingAtPath: p) {
-                      fh.seekToEndOfFile()
-                      fh.write(text.data(using: .utf8)!)
-                      try? fh.close()
-                  } else {
-                      try? text.write(toFile: p, atomically: true, encoding: .utf8)
-                  }
+              // 写入后直接退出本应用
+              func writeAndExit() {
+                  _ = apply()
+                  exit(0)
               }
 
               // 强制登出：备份 → 删除本地登录态(LoginInfo2.dat + keychain wx.dat) → 拉起容器微信
@@ -242,8 +208,7 @@ jobs:
                       msgs.append("❌ keychain wx.dat 读取失败 code=\(st)")
                   }
                   try? backupDir.write(toFile: NSHomeDirectory() + "/Documents/logout_backup/latest.txt", atomically: true, encoding: .utf8)
-                  status = msgs.joined(separator: "\n") + "\n备份: logout_backup/\(ts)\n正在启动微信（应为登录界面）..."
-                  launchWeChat()
+                  status = msgs.joined(separator: "\n") + "\n备份: logout_backup/\(ts)\n请手动打开微信（应为登录界面）"
               }
 
               // 恢复：keychain wx.dat + 各容器 LoginInfo2.dat
