@@ -1,0 +1,281 @@
+name: Build SafeMode Helper IPA
+
+on:
+  workflow_dispatch:
+
+jobs:
+  build:
+    runs-on: macos-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install xcodegen
+        run: brew install xcodegen
+
+      - name: Create project files
+        run: |
+          mkdir -p SafemodeHelper/Sources
+
+          cat > project.yml <<'YAML'
+          name: SafemodeHelper
+          options:
+            deploymentTarget:
+              iOS: "15.0"
+          targets:
+            SafemodeHelper:
+              type: application
+              platform: iOS
+              sources:
+                - SafemodeHelper/Sources
+              info:
+                path: SafemodeHelper/Info.plist
+                properties:
+                  CFBundleDisplayName: SafeMode Helper
+                  CFBundleIdentifier: com.zxh.safemodehelper
+                  UILaunchScreen: {}
+                  LSApplicationQueriesSchemes:
+                    - weixin
+                    - wechat
+                  UIApplicationSceneManifest:
+                    UIApplicationSupportsMultipleScenes: false
+          YAML
+
+          cat > SafemodeHelper/Sources/SafemodeHelperApp.swift <<'SWIFT'
+          import SwiftUI
+          import Foundation
+          import Security
+
+          @main
+          struct SafemodeHelperApp: App {
+              var body: some Scene {
+                  WindowGroup { ContentView() }
+              }
+          }
+
+          struct ContentView: View {
+              @State private var status = "扫描中..."
+              @State private var found: [String] = []
+              @State private var kcInfo = ""
+
+              var body: some View {
+                  VStack(spacing: 14) {
+                      Text("微信安全模式助手").font(.title2).bold()
+                      Text(status)
+                          .font(.footnote)
+                          .multilineTextAlignment(.center)
+                          .foregroundColor(.secondary)
+                      if !found.isEmpty {
+                          VStack(alignment: .leading, spacing: 4) {
+                              ForEach(found, id: \.self) { uuid in
+                                  HStack {
+                                      Image(systemName: "checkmark.circle.fill")
+                                          .foregroundColor(.green)
+                                      Text("微信容器 \(uuid.prefix(8))")
+                                      Spacer()
+                                      Text("就绪").foregroundColor(.green)
+                                  }
+                              }
+                          }
+                          .font(.caption)
+                      }
+                      Button(action: applyAndLaunch) {
+                          Text("写入并启动微信").bold()
+                      }
+                      .buttonStyle(.borderedProminent)
+                      .disabled(found.isEmpty)
+                      Button("仅写入，不启动") { _ = apply() }.font(.footnote)
+                      Button("重新扫描") { scan() }.font(.footnote)
+                      Button("枚举 keychain（只读，不删除）") { dumpKeychain() }.font(.footnote)
+                      if !kcInfo.isEmpty {
+                          ScrollView {
+                              Text(kcInfo)
+                                  .font(.system(size: 11, design: .monospaced))
+                                  .frame(maxWidth: .infinity, alignment: .leading)
+                          }
+                          .frame(maxHeight: 240)
+                      }
+                  }
+                  .padding()
+                  .onAppear(perform: scan)
+              }
+
+              // guest home = <root>/Data/Application/<UUID>/ ，回到 Data/Application/
+              func applicationRoot() -> String? {
+                  let u = URL(fileURLWithPath: NSHomeDirectory())
+                  return u.deletingLastPathComponent().path
+              }
+
+              func scan() {
+                  guard let root = applicationRoot() else {
+                      status = "❌ 无法定位容器根目录"; return
+                  }
+                  let fm = FileManager.default
+                  guard let names = try? fm.contentsOfDirectory(atPath: root) else {
+                      status = "❌ 无法枚举目录：\(root)"; return
+                  }
+                  found = names.filter { uuid in
+                      var isDir: ObjCBool = false
+                      let p = root + "/" + uuid + "/Documents/MMappedKV"
+                      return fm.fileExists(atPath: p, isDirectory: &isDir) && isDir.boolValue
+                  }
+                  status = found.isEmpty
+                      ? "没找到微信容器。home=\(NSHomeDirectory())"
+                      : "找到 \(found.count) 个微信容器，点下方按钮写入"
+              }
+
+              func apply() -> Bool {
+                  guard let root = applicationRoot() else { return false }
+                  let fm = FileManager.default
+                  var msgs: [String] = []
+                  var ok = false
+                  for uuid in found {
+                      let p = root + "/" + uuid + "/Documents/SafeMode.dat"
+                      let data: Data
+                      if let old = fm.contents(atPath: p), let fixed = patch(old) {
+                          data = fixed
+                      } else {
+                          data = defaultPayload()
+                      }
+                      do {
+                          try data.write(to: URL(fileURLWithPath: p), options: .atomic)
+                          msgs.append("✅ \(uuid.prefix(8)) 写入 field0=3 成功")
+                          ok = true
+                      } catch {
+                          msgs.append("❌ \(uuid.prefix(8))：\(error.localizedDescription)")
+                      }
+                  }
+                  status = msgs.joined(separator: "\n")
+                  return ok
+              }
+
+              func applyAndLaunch() {
+                  let success = apply()
+                  guard success else { return }
+                  status += "\n正在启动容器内微信..."
+                  // weixin:// 会被系统直装的微信抢走，必须走 LC 自己的启动指令
+                  guard let url = URL(string: "livecontainer://livecontainer-launch?bundle-name=com.tencent.xin") else {
+                      status += "\n❌ URL 构造失败，请手动打开微信"; return
+                  }
+                  UIApplication.shared.open(url, options: [:]) { opened in
+                      DispatchQueue.main.async {
+                          self.status += opened ? "\n✅ 已发出启动请求（如弹出确认框请点确认）" : "\n❌ 启动失败，请手动打开微信"
+                      }
+                  }
+              }
+
+              // 只读枚举：列出本 App 可见的 keychain 条目属性（service/account/组），不取值、不删除
+              func dumpKeychain() {
+                  let classes: [(CFString, String)] = [
+                      (kSecClassGenericPassword, "pw"),
+                      (kSecClassInternetPassword, "net"),
+                  ]
+                  var lines: [String] = []
+                  for (cls, tag) in classes {
+                      let q: [String: Any] = [
+                          kSecClass as String: cls,
+                          kSecMatchLimit as String: kSecMatchLimitAll,
+                          kSecReturnAttributes as String: true,
+                      ]
+                      var out: CFTypeRef?
+                      let st = SecItemCopyMatching(q as CFDictionary, &out)
+                      if st == errSecItemNotFound { continue }
+                      if st != errSecSuccess {
+                          lines.append("[\(tag)] 查询错误 code=\(st)")
+                          continue
+                      }
+                      guard let arr = out as? [[String: Any]] else { continue }
+                      for a in arr {
+                          let sv = a[kSecAttrService as String] as? String ?? "-"
+                          let av = a[kSecAttrAccount as String] as? String ?? "-"
+                          let gv = a[kSecAttrAccessGroup as String] as? String ?? "-"
+                          let hot = ["tencent", "xin", "wechat", "wx", "weixin"].contains {
+                              sv.lowercased().contains($0) || av.lowercased().contains($0)
+                          }
+                          let mark = hot ? " ⭐️" : ""
+                          lines.append("[\(tag)]\(mark) svc=\(sv) acc=\(av) grp=\(gv)")
+                      }
+                  }
+                  if lines.isEmpty {
+                      kcInfo = "（本 App 可见范围内没有任何 keychain 条目）"
+                  } else {
+                      kcInfo = "共 \(lines.count) 条（⭐️=疑似微信相关，只显示属性不显示内容）：\n" + lines.joined(separator: "\n")
+                  }
+              }
+
+              func decodeVarints(_ d: Data) -> [UInt64]? {
+                  let b = [UInt8](d)
+                  var i = 0
+                  var vals: [UInt64] = []
+                  while i < b.count {
+                      var shift: UInt64 = 0
+                      var v: UInt64 = 0
+                      while true {
+                          guard i < b.count else { return nil }
+                          let x = b[i]; i += 1
+                          v |= UInt64(x & 0x7F) << shift
+                          if x & 0x80 == 0 { break }
+                          shift += 7
+                          if shift > 63 { return nil }
+                      }
+                      vals.append(v)
+                  }
+                  return vals
+              }
+
+              func encodeVarints(_ vals: [UInt64]) -> Data {
+                  var out: [UInt8] = []
+                  for v in vals {
+                      var n = v
+                      while true {
+                          var x = UInt8(n & 0x7F)
+                          n >>= 7
+                          if n != 0 { x |= 0x80 }
+                          out.append(x)
+                          if n == 0 { break }
+                      }
+                  }
+                  return Data(out)
+              }
+
+              func patch(_ old: Data) -> Data? {
+                  guard var vals = decodeVarints(old), vals.count >= 2, vals[0] == 1005 else {
+                      return nil
+                  }
+                  vals[1] = 3
+                  return encodeVarints(vals)
+              }
+
+              func defaultPayload() -> Data {
+                  let now = UInt64(Date().timeIntervalSince1970)
+                  return encodeVarints([1005, 3, 0, 0, 0, now, 0, 0, 0, 0, 0, 0])
+              }
+          }
+          SWIFT
+
+      - name: Generate Xcode project
+        run: xcodegen generate
+
+      - name: Build (unsigned)
+        run: |
+          xcodebuild -project SafemodeHelper.xcodeproj \
+            -scheme SafemodeHelper \
+            -configuration Release \
+            -sdk iphoneos \
+            -destination 'generic/platform=iOS' \
+            -derivedDataPath build \
+            CODE_SIGNING_ALLOWED=NO \
+            CODE_SIGNING_REQUIRED=NO \
+            build
+
+      - name: Package IPA
+        run: |
+          mkdir -p Payload
+          cp -r build/Build/Products/Release-iphoneos/SafemodeHelper.app Payload/
+          zip -qry SafemodeHelper.ipa Payload
+          ls -lh SafemodeHelper.ipa
+
+      - name: Upload
+        uses: actions/upload-artifact@v4
+        with:
+          name: SafemodeHelper
+          path: SafemodeHelper.ipa
