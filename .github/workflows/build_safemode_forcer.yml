@@ -74,21 +74,64 @@ jobs:
               [[NSData dataWithBytes:out length:o] writeToFile:p atomically:YES];
           }
 
-          // 只看登录状态(构造函数每个 LC 进程只执行一次, dlopen 不会重复跑):
-          // 已登录(LoginInfo2.dat存在, =划掉后台后重新进来) -> 改 field0=3 + 建标记 -> 进自诊断
-          // 未登录(=清缓存强制退出后的那次启动) -> 什么都不做 -> 直达登录界面
+          // 状态机(判据不依赖任何登录文件, 全部基于实测行为):
+          //  - 微信消费 field0=3 进自诊断, 清缓存后自己把 field0 重置为 0 (16:16 / 21:0x 两次实测)
+          //  - 标记 .smf_done 微信不会动, 由 dylib 独占管理
+          // 构造函数仅 LC 冷启动后首次启动执行一次:
+          //   无标记            -> patch field0=3 + 建标记 -> 进自诊断
+          //   有标记 + field0=0 -> 微信已消费, 删标记, 不动 -> 直达登录界面
+          //   有标记 + field0>0 -> 自诊断待执行, 不动
+          static void smf_log(NSString *docs, NSString *fmt, ...) {
+              va_list args;
+              va_start(args, fmt);
+              NSString *line = [[NSString alloc] initWithFormat:fmt arguments:args];
+              va_end(args);
+              NSString *p = [docs stringByAppendingPathComponent:@".smf_log.txt"];
+              NSFileManager *fm = [NSFileManager defaultManager];
+              NSDictionary *attr = [fm attributesOfItemAtPath:p error:nil];
+              if (attr && [attr[NSFileSize] unsignedLongLongValue] > 16384) {
+                  [fm removeItemAtPath:p error:nil];
+              }
+              NSString *ts = [NSString stringWithFormat:@"%ld %@\n", (long)time(NULL), line];
+              NSFileHandle *fh = [NSFileHandle fileHandleForWritingAtPath:p];
+              if (fh) {
+                  [fh seekToEndOfFile];
+                  [fh writeData:[ts dataUsingEncoding:NSUTF8StringEncoding]];
+                  [fh closeFile];
+              } else {
+                  [ts writeToFile:p atomically:YES encoding:NSUTF8StringEncoding error:nil];
+              }
+          }
+
           __attribute__((constructor)) static void smf_init(void) {
               @autoreleasepool {
                   NSFileManager *fm = [NSFileManager defaultManager];
                   NSString *docs = [NSHomeDirectory() stringByAppendingPathComponent:@"Documents"];
-                  NSString *login = [docs stringByAppendingPathComponent:@"LoginInfo2.dat"];
                   NSString *marker = [docs stringByAppendingPathComponent:@".smf_done"];
-                  if (![fm fileExistsAtPath:login]) {
+                  NSString *p = [docs stringByAppendingPathComponent:@"SafeMode.dat"];
+
+                  // 读 field0
+                  uint64_t f0 = 0;
+                  NSData *d = [NSData dataWithContentsOfFile:p];
+                  if (d && d.length >= 2 && d.length < 4096) {
+                      uint64_t vals[32];
+                      int c = smf_read((const uint8_t *)d.bytes, (int)d.length, vals, 32);
+                      if (c >= 2 && vals[0] == 1005) f0 = vals[1];
+                  }
+
+                  BOOL hasMarker = [fm fileExistsAtPath:marker];
+                  if (hasMarker) {
+                      if (f0 == 0) {
+                          [fm removeItemAtPath:marker error:nil];
+                          smf_log(docs, @"SKIP_RESET f0=0 marker=deleted -> login screen");
+                      } else {
+                          smf_log(docs, @"SKIP_PENDING f0=%llu marker=kept", f0);
+                      }
                       return;
                   }
-                  [fm removeItemAtPath:marker error:nil];
                   smf_patch();
                   [@"" writeToFile:marker atomically:YES encoding:NSUTF8StringEncoding error:nil];
+                  smf_log(docs, @"PATCH f0_was=%llu marker=created -> safemode", f0);
               }
           }
           M
