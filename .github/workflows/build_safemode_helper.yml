@@ -86,6 +86,8 @@ jobs:
                       Button("仅写入，不启动") { _ = apply() }.font(.footnote)
                       Button("重新扫描") { scan() }.font(.footnote)
                       Button("枚举 keychain（只读，不删除）") { dumpKeychain() }.font(.footnote)
+                      Button("强制登出（备份后清除登录态并启动微信）", role: .destructive) { forceLogout() }.font(.footnote)
+                      Button("恢复上次登出备份") { restoreBackup() }.font(.footnote)
                       if !kcInfo.isEmpty {
                           ScrollView {
                               Text(kcInfo)
@@ -152,8 +154,12 @@ jobs:
                   let success = apply()
                   guard success else { return }
                   status += "\n正在启动容器内微信..."
-                  // weixin:// 会被系统直装的微信抢走，必须走 LC 自己的启动指令
-                  guard let url = URL(string: "livecontainer://livecontainer-launch?bundle-name=com.tencent.xin") else {
+                  launchWeChat()
+              }
+
+              func launchWeChat() {
+                  // bundle-name 必须是 .app 文件夹名（LC 源码: 与 bundlePath.lastPathComponent 比较）
+                  guard let url = URL(string: "livecontainer://livecontainer-launch?bundle-name=com.tencent.xin.app") else {
                       status += "\n❌ URL 构造失败，请手动打开微信"; return
                   }
                   UIApplication.shared.open(url, options: [:]) { opened in
@@ -161,6 +167,101 @@ jobs:
                           self.status += opened ? "\n✅ 已发出启动请求（如弹出确认框请点确认）" : "\n❌ 启动失败，请手动打开微信"
                       }
                   }
+              }
+
+              // 强制登出：备份 → 删除本地登录态(LoginInfo2.dat + keychain wx.dat) → 拉起容器微信
+              func forceLogout() {
+                  guard let root = applicationRoot(), !found.isEmpty else {
+                      status = "❌ 未找到微信容器"; return
+                  }
+                  let fm = FileManager.default
+                  let ts = String(Int(Date().timeIntervalSince1970))
+                  let backupDir = NSHomeDirectory() + "/Documents/logout_backup/" + ts
+                  try? fm.createDirectory(atPath: backupDir, withIntermediateDirectories: true)
+                  var msgs: [String] = []
+                  for uuid in found {
+                      let doc = root + "/" + uuid + "/Documents"
+                      let li = doc + "/LoginInfo2.dat"
+                      if fm.fileExists(atPath: li) {
+                          do {
+                              try fm.copyItem(atPath: li, toPath: backupDir + "/" + String(uuid.prefix(8)) + "_LoginInfo2.dat")
+                              try fm.removeItem(atPath: li)
+                              msgs.append("✅ \(String(uuid.prefix(8))) LoginInfo2.dat 已备份并删除")
+                          } catch {
+                              msgs.append("❌ \(String(uuid.prefix(8))) 处理 LoginInfo2.dat 失败：\(error.localizedDescription)")
+                          }
+                      } else {
+                          msgs.append("⚠️ \(String(uuid.prefix(8))) 无 LoginInfo2.dat")
+                      }
+                  }
+                  // keychain wx.dat：先取值备份再删
+                  let getQ: [String: Any] = [
+                      kSecClass as String: kSecClassGenericPassword,
+                      kSecAttrService as String: "wx.dat",
+                      kSecAttrAccount as String: "wx.dat",
+                      kSecReturnData as String: true,
+                  ]
+                  var out: CFTypeRef?
+                  let st = SecItemCopyMatching(getQ as CFDictionary, &out)
+                  if st == errSecSuccess, let data = out as? Data {
+                      try? data.write(to: URL(fileURLWithPath: backupDir + "/wx.dat.bin"), options: .atomic)
+                      let delQ: [String: Any] = [
+                          kSecClass as String: kSecClassGenericPassword,
+                          kSecAttrService as String: "wx.dat",
+                          kSecAttrAccount as String: "wx.dat",
+                      ]
+                      let ds = SecItemDelete(delQ as CFDictionary)
+                      msgs.append(ds == errSecSuccess ? "✅ keychain wx.dat 已备份并删除" : "❌ keychain wx.dat 删除失败 code=\(ds)")
+                  } else if st == errSecItemNotFound {
+                      msgs.append("⚠️ keychain 中没有 wx.dat")
+                  } else {
+                      msgs.append("❌ keychain wx.dat 读取失败 code=\(st)")
+                  }
+                  try? backupDir.write(toFile: NSHomeDirectory() + "/Documents/logout_backup/latest.txt", atomically: true, encoding: .utf8)
+                  status = msgs.joined(separator: "\n") + "\n备份: logout_backup/\(ts)\n正在启动微信（应为登录界面）..."
+                  launchWeChat()
+              }
+
+              // 恢复：keychain wx.dat + 各容器 LoginInfo2.dat
+              func restoreBackup() {
+                  let fm = FileManager.default
+                  guard let latest = try? String(contentsOfFile: NSHomeDirectory() + "/Documents/logout_backup/latest.txt", encoding: .utf8) else {
+                      status = "❌ 没有登出备份记录"; return
+                  }
+                  let dir = NSHomeDirectory() + "/Documents/logout_backup/" + latest.trimmingCharacters(in: .whitespacesAndNewlines)
+                  guard let root = applicationRoot() else { status = "❌ 无法定位容器根目录"; return }
+                  var msgs: [String] = []
+                  if let data = fm.contents(atPath: dir + "/wx.dat.bin") {
+                      let delQ: [String: Any] = [
+                          kSecClass as String: kSecClassGenericPassword,
+                          kSecAttrService as String: "wx.dat",
+                          kSecAttrAccount as String: "wx.dat",
+                      ]
+                      SecItemDelete(delQ as CFDictionary)
+                      let addQ: [String: Any] = [
+                          kSecClass as String: kSecClassGenericPassword,
+                          kSecAttrService as String: "wx.dat",
+                          kSecAttrAccount as String: "wx.dat",
+                          kSecValueData as String: data,
+                      ]
+                      let as2 = SecItemAdd(addQ as CFDictionary, nil)
+                      msgs.append(as2 == errSecSuccess ? "✅ keychain wx.dat 已恢复" : "❌ keychain 恢复失败 code=\(as2)")
+                  }
+                  for uuid in found {
+                      let src = dir + "/" + String(uuid.prefix(8)) + "_LoginInfo2.dat"
+                      if fm.fileExists(atPath: src) {
+                          let dst = root + "/" + uuid + "/Documents/LoginInfo2.dat"
+                          if fm.fileExists(atPath: dst) { try? fm.removeItem(atPath: dst) }
+                          do {
+                              try fm.copyItem(atPath: src, toPath: dst)
+                              msgs.append("✅ \(String(uuid.prefix(8))) LoginInfo2.dat 已恢复")
+                          } catch {
+                              msgs.append("❌ \(String(uuid.prefix(8))) 恢复失败：\(error.localizedDescription)")
+                          }
+                      }
+                  }
+                  if msgs.isEmpty { msgs.append("⚠️ 备份目录里没有可恢复的内容") }
+                  status = msgs.joined(separator: "\n")
               }
 
               // 只读枚举：列出本 App 可见的 keychain 条目属性（service/account/组），不取值、不删除
