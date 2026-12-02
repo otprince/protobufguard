@@ -36,6 +36,7 @@ jobs:
                   LSApplicationQueriesSchemes:
                     - weixin
                     - wechat
+                    - livecontainer
                   UIApplicationSceneManifest:
                     UIApplicationSupportsMultipleScenes: false
           YAML
@@ -159,13 +160,36 @@ jobs:
 
               func launchWeChat() {
                   // bundle-name 必须是 .app 文件夹名（LC 源码: 与 bundlePath.lastPathComponent 比较）
-                  guard let url = URL(string: "livecontainer://livecontainer-launch?bundle-name=com.tencent.xin.app") else {
+                  let urlStr = "livecontainer://livecontainer-launch?bundle-name=com.tencent.xin.app"
+                  var diag: [String] = []
+                  diag.append("t=\(String(Int(Date().timeIntervalSince1970)))")
+                  diag.append("url=\(urlStr)")
+                  diag.append("guestHome=\(NSHomeDirectory())")
+                  if let u = URL(string: "livecontainer://") {
+                      diag.append("canOpen=\(UIApplication.shared.canOpenURL(u))")
+                  }
+                  guard let url = URL(string: urlStr) else {
+                      diag.append("URL构造失败"); writeDiag(diag)
                       status += "\n❌ URL 构造失败，请手动打开微信"; return
                   }
                   UIApplication.shared.open(url, options: [:]) { opened in
                       DispatchQueue.main.async {
-                          self.status += opened ? "\n✅ 已发出启动请求（如弹出确认框请点确认）" : "\n❌ 启动失败，请手动打开微信"
+                          diag.append("opened=\(opened)")
+                          self.writeDiag(diag)
+                          self.status += opened ? "\n✅ 已发出启动请求（如弹出确认框请点确认）" : "\n❌ 系统拒绝启动，请手动打开微信"
                       }
+                  }
+              }
+
+              func writeDiag(_ lines: [String]) {
+                  let p = NSHomeDirectory() + "/Documents/launch_diag.txt"
+                  let text = lines.joined(separator: " | ") + "\n"
+                  if let fh = FileHandle(forWritingAtPath: p) {
+                      fh.seekToEndOfFile()
+                      fh.write(text.data(using: .utf8)!)
+                      try? fh.close()
+                  } else {
+                      try? text.write(toFile: p, atomically: true, encoding: .utf8)
                   }
               }
 
