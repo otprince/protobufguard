@@ -1,0 +1,137 @@
+name: Build SafeMode Forcer dylib v5 (hook-free, full cache-clean simulation)
+
+on:
+  workflow_dispatch:
+
+jobs:
+  build:
+    runs-on: macos-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install ldid
+        run: brew install ldid
+
+      - name: Write source
+        run: |
+          cat > safemode.m <<'M'
+          #import <Foundation/Foundation.h>
+          #import <stdint.h>
+
+          // ===== v5: 无 hook，纯文件层完整模拟微信自己的"自诊断清缓存"动作 =====
+          // 依据 snap_extra_A(登录态) vs snap_extra_B(真实清缓存后) 逐项差分:
+          //   删除: mmupdateinfo.pb / WCPay / WeVision / log (Documents根)
+          //         WechatPrivate/{wxamAutoClean, WCDBRecord, system_authorization.dat, fingersearch}
+          //         各用户hex目录下的 Avatar 缓存
+          //   剥离: LocalInfo.data (field1清空 + field7/field11删除, strip(A)==B 已逐字节验证)
+          //   不碰: MMKV / keychain / LoginInfo2.dat / wx.dat / plist / SafeMode.dat
+          // 幂等: 已剥离则 strip 返回 nil 不再写; 删除项不存在则跳过。每次 LC 冷启动可重复执行。
+
+          static int smf_varint(const uint8_t *d, int n, int *i, uint64_t *v) {
+              uint64_t r = 0; int sh = 0;
+              while (*i < n) {
+                  uint8_t c = d[(*i)++];
+                  r |= ((uint64_t)(c & 0x7F)) << sh;
+                  if (!(c & 0x80)) { *v = r; return 1; }
+                  sh += 7;
+                  if (sh > 63) return 0;
+              }
+              return 0;
+          }
+
+          // 已登录形状 -> 登出形状 (只动 field1/7/11, 其余原样)
+          static NSData *smf_strip(NSData *in) {
+              const uint8_t *d = (const uint8_t *)in.bytes;
+              int n = (int)in.length;
+              NSMutableData *out = [NSMutableData dataWithCapacity:n];
+              int i = 0;
+              BOOL changed = NO;
+              while (i < n) {
+                  int st = i;
+                  uint64_t tag;
+                  if (!smf_varint(d, n, &i, &tag)) return nil;
+                  uint64_t f = tag >> 3, wt = tag & 7;
+                  if (wt == 2) {
+                      uint64_t ln;
+                      if (!smf_varint(d, n, &i, &ln) || i + (int)ln > n) return nil;
+                      if (f == 1) {
+                          if (ln > 0) changed = YES;
+                          static const uint8_t empty[] = {0x0a, 0x00};
+                          [out appendBytes:empty length:2];
+                      } else if (f == 7 || f == 11) {
+                          changed = YES;
+                      } else {
+                          [out appendBytes:d + st length:(i + (int)ln - st)];
+                      }
+                      i += (int)ln;
+                  } else if (wt == 0) {
+                      uint64_t v;
+                      if (!smf_varint(d, n, &i, &v)) return nil;
+                      [out appendBytes:d + st length:(i - st)];
+                  } else {
+                      return nil;
+                  }
+              }
+              if (!changed) return nil;
+              return out;
+          }
+
+          static void smf_rm(NSString *path) {
+              if (path.length == 0) return;
+              [[NSFileManager defaultManager] removeItemAtPath:path error:nil];
+          }
+
+          __attribute__((constructor)) static void smf_init(void) {
+              @autoreleasepool {
+                  NSFileManager *fm = [NSFileManager defaultManager];
+                  NSString *home = NSHomeDirectory();
+                  NSString *docs = [home stringByAppendingPathComponent:@"Documents"];
+                  NSString *priv = [home stringByAppendingPathComponent:@"Library/WechatPrivate"];
+
+                  // ---- 1. 模拟微信清缓存的删除清单 ----
+                  smf_rm([docs stringByAppendingPathComponent:@"mmupdateinfo.pb"]);
+                  smf_rm([docs stringByAppendingPathComponent:@"WCPay"]);
+                  smf_rm([docs stringByAppendingPathComponent:@"WeVision"]);
+                  smf_rm([docs stringByAppendingPathComponent:@"log"]);
+                  smf_rm([priv stringByAppendingPathComponent:@"wxamAutoClean"]);
+                  smf_rm([priv stringByAppendingPathComponent:@"WCDBRecord"]);
+                  smf_rm([priv stringByAppendingPathComponent:@"system_authorization.dat"]);
+                  smf_rm([priv stringByAppendingPathComponent:@"fingersearch"]);
+
+                  // 头像缓存: 遍历 Documents 下的 32 位 hex 用户目录, 删其 Avatar 子目录
+                  NSArray *children = [fm contentsOfDirectoryAtPath:docs error:nil];
+                  for (NSString *c in children) {
+                      if (c.length != 32) continue;
+                      BOOL hex = YES;
+                      for (NSUInteger k = 0; k < 32; k++) {
+                          unichar ch = [c characterAtIndex:k];
+                          if (!((ch >= '0' && ch <= '9') || (ch >= 'a' && ch <= 'f'))) { hex = NO; break; }
+                      }
+                      if (hex) smf_rm([[docs stringByAppendingPathComponent:c] stringByAppendingPathComponent:@"Avatar"]);
+                  }
+
+                  // ---- 2. 剥离 LocalInfo.data (登录凭证) -> 直达登录界面 ----
+                  NSString *p = [docs stringByAppendingPathComponent:@"LocalInfo.data"];
+                  NSData *d = [NSData dataWithContentsOfFile:p];
+                  if (d && d.length >= 8 && d.length <= 65536) {
+                      NSData *out = smf_strip(d);
+                      if (out) [out writeToFile:p atomically:YES];
+                  }
+              }
+          }
+          M
+
+      - name: Compile
+        run: |
+          SDK=$(xcrun --sdk iphoneos --show-sdk-path)
+          clang -arch arm64 -dynamiclib -miphoneos-version-min=15.0 \
+            -isysroot "$SDK" -framework Foundation -fobjc-arc \
+            -o SafeModeForcer.dylib safemode.m
+          ldid -S SafeModeForcer.dylib
+          ls -l SafeModeForcer.dylib
+
+      - name: Upload
+        uses: actions/upload-artifact@v4
+        with:
+          name: SafeModeForcer
+          path: SafeModeForcer.dylib
