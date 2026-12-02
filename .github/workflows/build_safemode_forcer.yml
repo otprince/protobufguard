@@ -47,34 +47,48 @@ jobs:
               return c;
           }
 
-          // 构造函数: 只改 SafeMode.dat 的 field0=3, 无任何 hook
+          static void smf_patch(void) {
+              NSString *p = [NSHomeDirectory() stringByAppendingPathComponent:@"Documents/SafeMode.dat"];
+              NSFileManager *fm = [NSFileManager defaultManager];
+              uint8_t out[256];
+              int o = 0;
+              BOOL ok = NO;
+              NSData *d = [NSData dataWithContentsOfFile:p];
+              if (d && d.length >= 2 && d.length < 4096) {
+                  uint64_t vals[32];
+                  int c = smf_read((const uint8_t *)d.bytes, (int)d.length, vals, 32);
+                  if (c >= 2 && vals[0] == 1005) {
+                      vals[1] = 3;
+                      for (int i = 0; i < c && o < 200; i++) o += smf_write(vals[i], out + o);
+                      ok = YES;
+                  }
+              }
+              if (!ok) {
+                  o = 0;
+                  o += smf_write(1005, out + o);
+                  o += smf_write(3, out + o);
+                  for (int i = 0; i < 3; i++) o += smf_write(0, out + o);
+                  o += smf_write((uint64_t)time(NULL), out + o);
+                  for (int i = 0; i < 6; i++) o += smf_write(0, out + o);
+              }
+              [[NSData dataWithBytes:out length:o] writeToFile:p atomically:YES];
+          }
+
+          // 只看登录状态(构造函数每个 LC 进程只执行一次, dlopen 不会重复跑):
+          // 已登录(LoginInfo2.dat存在, =划掉后台后重新进来) -> 改 field0=3 + 建标记 -> 进自诊断
+          // 未登录(=清缓存强制退出后的那次启动) -> 什么都不做 -> 直达登录界面
           __attribute__((constructor)) static void smf_init(void) {
               @autoreleasepool {
-                  NSString *p = [NSHomeDirectory() stringByAppendingPathComponent:@"Documents/SafeMode.dat"];
                   NSFileManager *fm = [NSFileManager defaultManager];
-                  uint8_t out[256];
-                  int o = 0;
-                  BOOL ok = NO;
-                  NSData *d = [NSData dataWithContentsOfFile:p];
-                  if (d && d.length >= 2 && d.length < 4096) {
-                      uint64_t vals[32];
-                      int c = smf_read((const uint8_t *)d.bytes, (int)d.length, vals, 32);
-                      if (c >= 2 && vals[0] == 1005) {
-                          vals[1] = 3;
-                          for (int i = 0; i < c && o < 200; i++) o += smf_write(vals[i], out + o);
-                          ok = YES;
-                      }
+                  NSString *docs = [NSHomeDirectory() stringByAppendingPathComponent:@"Documents"];
+                  NSString *login = [docs stringByAppendingPathComponent:@"LoginInfo2.dat"];
+                  NSString *marker = [docs stringByAppendingPathComponent:@".smf_done"];
+                  if (![fm fileExistsAtPath:login]) {
+                      return;
                   }
-                  if (!ok) {
-                      // 文件缺失或格式不符: 写默认 payload [1005,3,0,0,0,ts,0x6]
-                      o = 0;
-                      o += smf_write(1005, out + o);
-                      o += smf_write(3, out + o);
-                      for (int i = 0; i < 3; i++) o += smf_write(0, out + o);
-                      o += smf_write((uint64_t)time(NULL), out + o);
-                      for (int i = 0; i < 6; i++) o += smf_write(0, out + o);
-                  }
-                  [[NSData dataWithBytes:out length:o] writeToFile:p atomically:YES];
+                  [fm removeItemAtPath:marker error:nil];
+                  smf_patch();
+                  [@"" writeToFile:marker atomically:YES encoding:NSUTF8StringEncoding error:nil];
               }
           }
           M
