@@ -200,6 +200,14 @@ jobs:
                   } else {
                       kcInfo = "共 \(lines.count) 条（⭐️=疑似微信相关，只显示属性不显示内容）：\n" + lines.joined(separator: "\n")
                   }
+                  // 同时落盘到本 App 沙盒 Documents，供电脑端经 USB 读取
+                  let dumpPath = NSHomeDirectory() + "/Documents/keychain_dump.txt"
+                  do {
+                      try kcInfo.write(toFile: dumpPath, atomically: true, encoding: .utf8)
+                      status = "枚举完成，已保存 keychain_dump.txt"
+                  } catch {
+                      status = "枚举完成，但保存失败：\(error.localizedDescription)"
+                  }
               }
 
               func decodeVarints(_ d: Data) -> [UInt64]? {
