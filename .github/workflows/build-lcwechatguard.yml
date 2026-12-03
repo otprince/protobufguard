@@ -11,20 +11,34 @@ jobs:
     steps:
       - uses: actions/checkout@v4
 
+      - name: Install ldid
+        run: |
+          brew install ldid || brew install ProcursusTeam/ldid/ldid
+          ldid -v || true
+
+      - name: Check source
+        run: |
+          ls -l
+          head -5 LCWeChatGuard.m
+
       - name: Build dylib
         run: |
+          set -e
+          SDK=$(xcrun --sdk iphoneos --show-sdk-path)
+          echo "SDK=$SDK"
           xcrun --sdk iphoneos clang \
             -dynamiclib \
             -arch arm64 \
             -miphoneos-version-min=15.0 \
             -fobjc-arc \
+            -isysroot "$SDK" \
             -framework Foundation \
-            -lc++ \
             -O2 \
+            -Wall \
             -o LCWeChatGuard.dylib \
             LCWeChatGuard.m
           ldid -S LCWeChatGuard.dylib
-          xcrun --sdk iphoneos otool -h LCWeChatGuard.dylib | head -5
+          xcrun --sdk iphoneos otool -h LCWeChatGuard.dylib | head -6
           ls -lh LCWeChatGuard.dylib
 
       - name: Upload
